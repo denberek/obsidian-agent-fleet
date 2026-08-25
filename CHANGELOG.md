@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.1 — 2026-08-24
+
+**Pi chat images go native.** Images pasted into chat or sent through channels now travel to Pi agents inline over RPC (PNG/JPEG/GIF/WebP, byte-sniffed, up to Pi's ~4.5 MiB encoded ceiling) instead of the Read-tool path — base64 payloads are never persisted or logged; chat history keeps only name/path/MIME metadata.
+
+- Images that can't ride native transport (oversized, non-raster) fall back to the existing Read-tool path automatically, in chat and channels alike — Claude/Codex attachments are entirely unaffected and keep accepting anything the Read tool can handle.
+- Attaching an image to a Pi agent whose selected model reports no image support shows a non-blocking heads-up sourced from `pi --list-models`.
+- Image-only channel messages always end with an explicit analyze instruction again.
+- Community Plugins review fix: dynamic popover positioning in Revision mode now uses `setCssStyles` instead of direct style assignment (`obsidianmd/no-static-styles-assignment`).
+- Built-in fleet-orchestrator and agent-fleet-system guidance refreshed.
+
 ## 0.20.0 — 2026-08-16
 
 **New: Revision mode.** Review a document your agent wrote and send precise, passage-anchored feedback back to the exact conversation that produced it — without annotation syntax ever touching the markdown.

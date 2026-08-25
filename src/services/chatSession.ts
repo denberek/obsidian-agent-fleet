@@ -39,6 +39,10 @@ import {
 } from "../adapters/codexAdapter";
 import { buildPiCommonArgs, warnDroppedRulesOnce } from "../adapters/piAdapter";
 import { writePiExtensions } from "../adapters/piExtensions";
+import {
+  toPersistedImageAttachment,
+  type NativeImageAttachment,
+} from "../utils/chatImages";
 
 /** Generate a fresh message id (uuid v4). */
 function newMessageId(): string {
@@ -88,6 +92,9 @@ export interface ChatTurnOptions {
    *  turn's provenance (e.g. a Revision mode request) without making the
    *  message unreadable to older builds. */
   metadata?: ChatMessageMetadata;
+  /** Transient provider-neutral image payloads. ChatSession sends these only
+   *  through Pi RPC; persisted history receives the base64-free projection. */
+  nativeImages?: NativeImageAttachment[];
 }
 
 /** Dependencies a long-lived session can be re-pointed at. The plugin rebuilds
@@ -1822,6 +1829,7 @@ export class ChatSession {
       content: displayText,
       timestamp: new Date().toISOString(),
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      imageAttachments: options?.nativeImages?.map(toPersistedImageAttachment),
       metadata: options?.metadata,
     });
 
@@ -1854,9 +1862,18 @@ export class ChatSession {
       this.setStreaming(true);
       this.armWatchdog();
       try {
-        this.process!.stdin!.write(
-          JSON.stringify({ id: `turn-${++this.piCommandSeq}`, type: "prompt", message: messageText }) + "\n",
-        );
+        const images = options?.nativeImages?.map(({ data, mimeType }) => ({
+          type: "image" as const,
+          data,
+          mimeType,
+        }));
+        const command = {
+          id: `turn-${++this.piCommandSeq}`,
+          type: "prompt",
+          message: messageText,
+          ...(images && images.length > 0 ? { images } : {}),
+        };
+        this.process!.stdin!.write(JSON.stringify(command) + "\n");
       } catch (err) {
         this.pendingTurns = 0;
         this.clearWatchdog();
@@ -2114,13 +2131,20 @@ export class ChatSession {
         content: text,
         timestamp: new Date().toISOString(),
         attachments: attachments && attachments.length > 0 ? attachments : undefined,
+        imageAttachments: options?.nativeImages?.map(toPersistedImageAttachment),
         metadata: options?.metadata,
       });
       const steering = this.isStreaming || this.pendingTurns > 0;
+      const images = options?.nativeImages?.map(({ data, mimeType }) => ({
+        type: "image" as const,
+        data,
+        mimeType,
+      }));
       const command: Record<string, unknown> = {
         id: `${steering ? "steer" : "follow"}-${++this.piCommandSeq}`,
         type: "prompt",
         message: fullText ?? text,
+        ...(images && images.length > 0 ? { images } : {}),
       };
       if (steering) command.streamingBehavior = "steer";
       try {
@@ -2143,6 +2167,7 @@ export class ChatSession {
         content: text,
         timestamp: new Date().toISOString(),
         attachments: attachments && attachments.length > 0 ? attachments : undefined,
+        imageAttachments: options?.nativeImages?.map(toPersistedImageAttachment),
         metadata: options?.metadata,
       });
       this.codexQueue.push(fullText ?? text);
@@ -2159,6 +2184,7 @@ export class ChatSession {
       content: text,
       timestamp: new Date().toISOString(),
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      imageAttachments: options?.nativeImages?.map(toPersistedImageAttachment),
       metadata: options?.metadata,
     });
 

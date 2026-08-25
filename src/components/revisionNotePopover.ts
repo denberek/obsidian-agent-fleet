@@ -184,8 +184,10 @@ export class RevisionNotePopover {
     if (top + height > this.ownerWindow.innerHeight - VIEWPORT_MARGIN) {
       top = rect.top - height - 10;
     }
-    this.el.style.left = `${Math.max(VIEWPORT_MARGIN, left)}px`;
-    this.el.style.top = `${Math.max(VIEWPORT_MARGIN, top)}px`;
+    this.el.setCssStyles({
+      left: `${Math.max(VIEWPORT_MARGIN, left)}px`,
+      top: `${Math.max(VIEWPORT_MARGIN, top)}px`,
+    });
   }
 
   private async submit(): Promise<void> {

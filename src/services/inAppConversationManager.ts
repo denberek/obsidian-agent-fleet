@@ -6,6 +6,7 @@ import type {
   UsageRecord,
 } from "../types";
 import type { FleetRepository } from "../fleetRepository";
+import type { NativeImageAttachment } from "../utils/chatImages";
 import type { McpAuthManager } from "./mcpAuth";
 import { ChatSession, type StreamEvent, type ToolCall } from "./chatSession";
 
@@ -77,6 +78,9 @@ export interface ManagedTurnRequest {
    *  CLI-only revision instructions, …). Never stored in history. */
   fullText?: string;
   attachments?: string[];
+  /** Transient native image payloads. Retained while a turn is queued but
+   *  never included in manager events or persisted with their base64 data. */
+  nativeImages?: NativeImageAttachment[];
   origin: ManagedTurnOrigin;
   policy: ManagedTurnPolicy;
   /** Optional metadata persisted on the stored user `ChatMessage`. */
@@ -307,6 +311,7 @@ export class InAppConversationManager {
     if (canInject && active) {
       entry.session.injectMessage(request.displayText, request.fullText, request.attachments, {
         metadata: request.messageMeta,
+        nativeImages: request.nativeImages,
       });
       if (request.onEvent) active.listeners.push(request.onEvent);
       this.emit(entry, {
@@ -408,7 +413,7 @@ export class InAppConversationManager {
         onEvent,
         request.fullText,
         request.attachments,
-        { metadata: request.messageMeta },
+        { metadata: request.messageMeta, nativeImages: request.nativeImages },
       );
       // ChatSession resolves the provider turn after enqueuing its conversation
       // write. Do not report managed completion (or let Revision delete its

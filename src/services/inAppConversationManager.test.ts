@@ -439,7 +439,13 @@ describe("InAppConversationManager turn policy", () => {
       h.manager.send(TARGET, {
         displayText: "also this",
         fullText: "also this (expanded)",
-        attachments: ["notes.md"],
+        attachments: ["notes.md", "shot.png"],
+        nativeImages: [{
+          displayName: "shot.png",
+          vaultPath: "_fleet/chat-images/shot.png",
+          mimeType: "image/png",
+          data: "iVBORw0KGgo=",
+        }],
         origin: "chat",
         policy: "interactive",
       }),
@@ -452,7 +458,15 @@ describe("InAppConversationManager turn policy", () => {
     expect(h.session().injects[0]).toMatchObject({
       text: "also this",
       fullText: "also this (expanded)",
-      attachments: ["notes.md"],
+      attachments: ["notes.md", "shot.png"],
+      options: {
+        nativeImages: [{
+          displayName: "shot.png",
+          vaultPath: "_fleet/chat-images/shot.png",
+          mimeType: "image/png",
+          data: "iVBORw0KGgo=",
+        }],
+      },
     });
     expect(followUp.settled()).toBe("pending");
 

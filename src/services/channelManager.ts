@@ -14,6 +14,11 @@ import type { ChannelAdapter, InboundImage, InboundMessage } from "./channels/ad
 import { SlidingWindowRateLimiter } from "./channels/rateLimiter";
 import { markdownToMrkdwn, splitForTransport } from "./channels/formatter";
 import { stripRememberTags } from "../utils/memoryFormat";
+import {
+  getChatBackendCapabilities,
+  prepareNativeImage,
+  type NativeImageAttachment,
+} from "../utils/chatImages";
 
 /**
  * Factory that builds a concrete `ChannelAdapter` for a given channel config.
@@ -50,6 +55,12 @@ export interface ChannelManagerDeps {
   recordUsage?: (record: UsageRecord) => void;
   /** Injectable clock, primarily for tests. */
   now?: () => number;
+}
+
+interface SavedInboundImages {
+  pathContext: string;
+  nativeImages: NativeImageAttachment[];
+  names: string[];
 }
 
 export interface ChannelMetrics {
@@ -523,13 +534,22 @@ export class ChannelManager {
         messageText = msg.text;
       }
 
-      // Save inbound images to vault and prepend file-path context so the
-      // agent can read them via its Read tool (same pattern as chat view).
+      // Save inbound images for durable vault access. Pi receives supported
+      // raster images natively; other backends (and unsupported/oversized Pi
+      // images) retain the existing Read-tool path context.
+      let nativeImages: NativeImageAttachment[] | undefined;
+      let imageNames: string[] | undefined;
       if (msg.images && msg.images.length > 0) {
-        const imageContext = await this.saveInboundImages(msg.images);
-        if (imageContext) {
-          messageText = imageContext + (messageText ? messageText : "Please analyze this image.");
-        }
+        const agent = this.deps.getRepository().getAgentByName(agentName);
+        const capabilities = getChatBackendCapabilities(agent?.adapter);
+        const saved = await this.saveInboundImages(msg.images, capabilities.nativeImages);
+        nativeImages = saved.nativeImages.length > 0 ? saved.nativeImages : undefined;
+        imageNames = saved.names.length > 0 ? saved.names : undefined;
+        const hadUserText = messageText.length > 0;
+        if (saved.pathContext) messageText = saved.pathContext + messageText;
+        // Image-only messages still end with an explicit instruction, whether
+        // or not path context was prepended.
+        if (!hadUserText) messageText += "Please analyze this image.";
       }
 
       // ── Follow-up injection ───────────────────────────────
@@ -540,7 +560,7 @@ export class ChannelManager {
       // through and chains as its own sequential turn.
       const active = this.activeTurns.get(convKey);
       if (active && active.agent === agentName && active.session.isStreaming) {
-        active.session.injectMessage(messageText);
+        active.session.injectMessage(messageText, undefined, imageNames, { nativeImages });
         return;
       }
 
@@ -552,7 +572,16 @@ export class ChannelManager {
       const prevTail = this.turnTails.get(convKey) ?? Promise.resolve();
       const run = prevTail.catch(() => undefined).then(() => {
         this.activeTurns.set(convKey, { agent: agentName, session });
-        return this.runChannelTurn(adapter, channel, msg.conversationId, agentName, session, messageText)
+        return this.runChannelTurn(
+          adapter,
+          channel,
+          msg.conversationId,
+          agentName,
+          session,
+          messageText,
+          imageNames,
+          nativeImages,
+        )
           .finally(() => {
             this.activeTurns.delete(convKey);
           });
@@ -577,6 +606,8 @@ export class ChannelManager {
     agentName: string,
     session: ChatSession,
     messageText: string,
+    imageNames?: string[],
+    nativeImages?: NativeImageAttachment[],
   ): Promise<void> {
     const metrics = this.ensureMetrics(channel.name);
     const multiAgent = channel.allowedAgents.length > 1 ||
@@ -639,7 +670,7 @@ export class ChannelManager {
         } else if (event.type === "result") {
           flush();
         }
-      });
+      }, undefined, imageNames, { nativeImages });
     } catch (err) {
       console.error(`Agent Fleet: channel turn failed on ${channel.name}/${conversationId}`, err);
       enqueueDelivery(`_Sorry — the agent run failed. ${err instanceof Error ? err.message : String(err)}_`);
@@ -674,46 +705,67 @@ export class ChannelManager {
   //  Inbound image handling
   // ═══════════════════════════════════════════════════════
 
-  /**
-   * Save downloaded images to the vault and return a text block that tells the
-   * agent where to find them. Mirrors the chat view's image attachment approach:
-   * the agent reads the image from disk using its Read tool.
-   */
-  private async saveInboundImages(images: InboundImage[]): Promise<string> {
+  /** Save downloaded images to the vault. Supported Pi images become native
+   * RPC payloads; every other image retains the Read-tool fallback. */
+  private async saveInboundImages(
+    images: InboundImage[],
+    useNativeImages: boolean,
+  ): Promise<SavedInboundImages> {
     const settings = this.deps.getSettings();
-    const dir = `${settings.fleetFolder}/chat-images`;
+    const dir = normalizePath(`${settings.fleetFolder}/chat-images`);
     const sections: string[] = [];
+    const nativeImages: NativeImageAttachment[] = [];
+    const names: string[] = [];
 
     for (const img of images) {
+      const safeName = img.filename.replace(/[\\/:*?"<>|]/g, "-");
       try {
-        // Ensure directory exists
-        if (!this.deps.vault.getAbstractFileByPath(normalizePath(dir))) {
-          await this.deps.vault.createFolder(normalizePath(dir));
+        if (!this.deps.vault.getAbstractFileByPath(dir)) {
+          await this.deps.vault.createFolder(dir);
         }
-        const filePath = normalizePath(`${dir}/${img.filename}`);
-        // Avoid overwriting — append timestamp if needed
+        const filePath = normalizePath(`${dir}/${safeName}`);
         let finalPath = filePath;
         if (this.deps.vault.getAbstractFileByPath(filePath)) {
-          const dot = img.filename.lastIndexOf(".");
-          const base = dot > 0 ? img.filename.slice(0, dot) : img.filename;
-          const ext = dot > 0 ? img.filename.slice(dot) : "";
+          const dot = safeName.lastIndexOf(".");
+          const base = dot > 0 ? safeName.slice(0, dot) : safeName;
+          const ext = dot > 0 ? safeName.slice(dot) : "";
           finalPath = normalizePath(`${dir}/${base}_${Date.now()}${ext}`);
         }
         await this.deps.vault.createBinary(finalPath, img.data);
+        names.push(safeName);
 
-        // Build absolute path for the agent's Read tool
+        if (useNativeImages) {
+          try {
+            nativeImages.push(prepareNativeImage(img.data, safeName, finalPath));
+            continue;
+          } catch (err) {
+            // Pi's Read tool can resize/convert some images that are unsuitable
+            // for direct inline transport, so preserve a safe fallback.
+            console.warn(
+              `Agent Fleet: channel image "${safeName}" cannot use native Pi transport; falling back to Read`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+
         const adapter = this.deps.vault.adapter;
         const basePath = (adapter as { basePath?: string }).basePath ?? "";
         const absPath = basePath ? `${basePath}/${finalPath}` : finalPath;
-
-        sections.push(`### Image: ${img.filename}\nThe image file is located at: ${absPath}\nPlease read and analyze this image.`);
+        sections.push(
+          `### Image: ${safeName}\nThe image file is located at: ${absPath}\nPlease read and analyze this image.`,
+        );
       } catch (err) {
-        console.warn("Agent Fleet: failed to save inbound image", img.filename, err);
+        console.warn("Agent Fleet: failed to save inbound image", safeName, err);
       }
     }
 
-    if (sections.length === 0) return "";
-    return `## Attached Images\n\n${sections.join("\n\n")}\n\n---\n\n`;
+    return {
+      pathContext: sections.length > 0
+        ? `## Attached Images\n\n${sections.join("\n\n")}\n\n---\n\n`
+        : "",
+      nativeImages,
+      names,
+    };
   }
 
   // ═══════════════════════════════════════════════════════

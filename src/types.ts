@@ -571,7 +571,10 @@ export interface ChatMessage {
   content: string;
   timestamp: string;
   toolCalls?: Array<{ name: string; command?: string }>;
-  attachments?: string[]; // filenames of attached documents
+  attachments?: string[]; // filenames of attached documents (legacy-compatible display metadata)
+  /** Structured, vault-relative image metadata. Base64 image bytes are never
+   * persisted; Pi's own session remains the primary provider-history store. */
+  imageAttachments?: import("./utils/chatImages").PersistedImageAttachment[];
   /** Optional provenance. Omitted for ordinary typed chat turns. */
   metadata?: ChatMessageMetadata;
 }

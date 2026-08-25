@@ -29,6 +29,8 @@ export interface PiModelEntry {
   context: string;
   /** Whether the thinking column said yes. */
   thinking: boolean;
+  /** Whether Pi reports native image input support for this model. */
+  images: boolean;
 }
 
 /** Provider ids that belong to the Anthropic family. */
@@ -53,6 +55,7 @@ export function parsePiModelList(output: string): PiModelEntry[] {
       value: `${provider}/${id}`,
       context: cols[2] ?? "",
       thinking: cols[4] === "yes",
+      images: cols[5] === "yes",
     });
   }
   return entries;

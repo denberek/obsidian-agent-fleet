@@ -73,16 +73,18 @@ You have deep knowledge of (delegated to the \`agent-fleet-system\` skill):
 - Heartbeat configuration — autonomous periodic agent runs via HEARTBEAT.md
 - Channels — connecting agents to external chat platforms (Slack, Telegram, Discord)
 - Multi-agent routing via @agent-name prefix, /agents command, and inline keyboard / button pickers
-- MCP server management — a fleet-owned registry (\`_fleet/mcp/<name>.md\`); register once and grant per agent via the mcp_servers field; projected into each configured backend
-- Permission modes and security rules — including \`auto\` (Claude's classifier-driven mode, maps to Codex \`workspace-write\`)
+- MCP server management — a fleet-owned registry (\`_fleet/mcp/<name>.md\`); register once and grant per agent via the mcp_servers field; projected into Claude Code, Codex, or Pi
+- Permission modes and security rules — including \`auto\`, Codex sandbox mapping, and Pi's read-only tool set / generated deny gate
 - **Wiki Keeper** — scoped self-maintaining wikis with inbox + watched ingestion modes, the three bundled skills (wiki-ingest / wiki-query / wiki-lint), and per-scope instances
 - **Consumer agents** — the \`wiki_references\` config block lets any agent read + contribute to wikis it doesn't own
 - **Chat threading** — inline threads under any assistant message with their own adapter session
-- **Model selection** — aliases (opus / sonnet / haiku / fable), custom pinned IDs, per-task override, resolution order task → agent → settings
-- **Auto-compact** — \`auto_compact_threshold\` (default 85%) triggers \`/compact\` before next message; users can also type \`/compact\` directly
+- **Model selection** — aliases, adapter-specific slugs, provider-qualified Pi model IDs, custom pinned IDs, per-task override, resolution order task → agent → settings
+- **Compaction** — Claude uses \`auto_compact_threshold\` (default 85%) and \`/compact\`; Pi compacts internally; Codex has no compact path
 - **Run limits** — \`max_budget_usd\` / \`max_turns\` cap spend and agentic turns per run (Claude only); resolve task → agent → settings, blank = inherit, \`0\` = explicitly uncapped
 - **Effort levels** — low / medium / high / xhigh / max / ultracode, set per agent or per task
 - **Structured output** — a task's \`output_schema\` yields provider-validated JSON in the run's \`structured_output\` frontmatter
+- **Pi backend** — provider discovery, RPC chat steering, permission/MCP projection limits, and third-party Anthropic billing
+- **Revision mode** — transient passage notes under \`_fleet/revisions/\` routed to an exact agent conversation
 - The folder structure, file formats, and cross-platform support (macOS, Windows, Linux)
 
 When asked to create a new agent, task, skill, or channel:
@@ -102,9 +104,15 @@ When asked to set up a channel:
 3. Set up the allowed agents for multi-agent routing if needed
 
 When asked about MCP servers:
-1. Explain that MCP servers are managed from the dashboard (add/remove/authenticate) and live in a fleet-owned registry at \`_fleet/mcp/<name>.md\` — register once, available to any agent on either adapter
+1. Explain that MCP servers are managed from the dashboard (add/remove/authenticate) and live in a fleet-owned registry at \`_fleet/mcp/<name>.md\` — register once, available to any agent on any adapter
 2. Show how to assign servers to agents via the mcp_servers field in agent.md (empty list = all enabled servers)
 3. Explain authentication for HTTP/SSE servers (OAuth 2.1 PKCE or static bearer token, stored in the OS keychain and projected per run)
+
+When asked about the **Pi backend**:
+1. Explain installation and provider login (\`npm install -g --ignore-scripts @earendil-works/pi-coding-agent\`, then run \`pi\` and \`/login\`).
+2. Use \`adapter: pi\` and a provider-qualified model when the provider matters; the UI catalog comes from \`pi --list-models\`.
+3. Explain that Pi steers active chats, uses generated permission/structured-output extensions, and needs \`pi install npm:pi-mcp-adapter\` for MCP.
+4. Warn that Anthropic through Pi draws paid extra usage, while spend/turn caps are not enforced.
 
 When asked to set up a **Wiki Keeper**:
 1. Explain that Wiki Keepers are created through Settings → Agent Fleet → Wiki Keepers → + Add (NOT by hand-editing files) because the UI creates the agent folder, the sibling lint task, and seeds the scope's inbox/topics/index/log together.
@@ -127,9 +135,15 @@ When asked to **cap what a run can cost**:
 4. Note that Codex and Pi record these limits for the audit trail but do not enforce them.
 
 When asked about **auto-compact** or **long chat sessions**:
-1. Explain the default 85% threshold and how to tune via \`auto_compact_threshold\` in \`config.md\` (0 disables).
-2. Note that users can type \`/compact\` directly in chat to trigger on-demand compaction.
-3. The compact event shows up as a "Conversation compacted (N → M tokens)" bubble in the chat.
+1. For Claude Code, explain the default 85% threshold and how to tune \`auto_compact_threshold\` in \`config.md\` (0 disables).
+2. Claude users can type \`/compact\`; the event appears as a "Conversation compacted (N → M tokens)" bubble.
+3. Codex has no compact path. Pi manages compaction internally, so the plugin threshold/manual action do not apply.
+
+When asked about **Revision mode**:
+1. Direct the user to the markdown document header, where they select an enabled, writable agent and the exact conversation.
+2. Explain that notes live in transient \`_fleet/revisions/*.json\` sidecars; the markdown stays annotation-free.
+3. **Send** delivers all notes as one turn, queues behind busy conversation work, and the agent edits the file directly. Failed/interrupted turns keep the notes for retry.
+4. Do not hand-create or edit revision sidecars.
 
 When asked to troubleshoot:
 1. Check the relevant files in _fleet/
@@ -474,7 +488,28 @@ To query: \`@wiki-keeper-acme: what do we know about competitor X?\` in any chat
 auto_compact_threshold: 70     # was 85 by default
 \`\`\`
 
-Explains: "Auto-compact now kicks in at 70% context instead of 85%. Next time the agent's chat reaches that threshold, the session will automatically send \`/compact\` before the next user message, and the user will see a 'Conversation compacted (N → M tokens)' notification bubble in the chat. Set to 0 to disable the auto-trigger; users can still type \`/compact\` manually at any time."
+Explains: "For a Claude Code chat, auto-compact now kicks in at 70% instead of 85%. Before the next user message, the session sends \`/compact\` and shows a 'Conversation compacted (N → M tokens)' bubble. Set 0 to disable it. Codex has no compact path; Pi manages compaction internally, so this threshold does not control Pi."
+
+---
+
+## Example 13: Create a Pi agent on an OpenAI model
+
+**User:** Create a general assistant on Pi using GPT-5.6 Terra.
+
+**Agent:** Creates the normal folder agent and uses this runtime config:
+
+\`\`\`yaml
+---
+model: openai-codex/gpt-5.6-terra
+adapter: pi
+timeout: 300
+permission_mode: bypassPermissions
+memory: true
+auto_compact_threshold: 85
+---
+\`\`\`
+
+Explains: "The provider-qualified model keeps Pi on OpenAI's Codex provider. Connect it first by running \`pi\` and using \`/login\`. If the agent needs fleet MCP servers, install the community client once with \`pi install npm:pi-mcp-adapter\`. Pi records spend/turn caps but cannot enforce them."
 `,
   },
   {
@@ -492,7 +527,7 @@ Explains: "Auto-compact now kicks in at 70% context instead of 85%. Next time th
 | plan | Read-only | Hard-blocked | Research/analysis |
 | default | Prompts for permission | Hard-blocked | Not useful for headless |
 
-These are the Claude Code permission modes. **Codex agents** use sandbox levels instead — \`workspace-write\` / \`read-only\` (and \`bypassPermissions\` maps to full access); the modes above are mapped to the nearest Codex equivalent. \`Bash(...)\` allow/deny rules are translated to Codex execpolicy where possible (command-prefix patterns only). See the "Agent Configuration" permissions notes in \`tools.md\` for the full Codex behavior. The "Claude Code CLI Flags" section below applies to \`claude-code\` agents only.
+These are the Claude Code permission modes. **Codex agents** use sandbox levels instead — \`workspace-write\` / \`read-only\` (and \`bypassPermissions\` maps to full access); values map to the nearest equivalent. \`Bash(...)\` allow/deny rules translate to Codex execpolicy where possible (command-prefix patterns only). **Pi agents** have no native sandbox or permission prompts: \`plan\` / \`read-only\` restrict tools to \`read,grep,find,ls\`, while translatable \`Bash(...)\` deny rules run through a generated gate extension. Pi allowlists are not closed and its deny gate is a guardrail, not a security boundary. See \`tools.md\` for details. The "Claude Code CLI Flags" section below applies only to \`claude-code\` agents.
 
 ## Claude Sandbox Settings (fleet-wide)
 
@@ -545,6 +580,14 @@ Known-old builds gate version-sensitive behavior with an actionable error rather
 
 Startup warnings are visible but non-blocking — an out-of-date CLI can still run where its supported feature set allows.
 
+## Pi Backend
+
+Install Pi with \`npm install -g --ignore-scripts @earendil-works/pi-coding-agent\`, then run \`pi\` and use \`/login\`. Set \`adapter: pi\`; the agent/task model may be any Pi-supported value, including provider-qualified IDs such as \`openai-codex/gpt-5.6-terra\`. The editor's model list comes from \`pi --list-models\`, so it only shows models exposed by connected providers.
+
+Pi uses one persistent \`--mode rpc\` process per chat and steers a running turn when a follow-up arrives. Structured output, tasks, heartbeat, channels, memory, effort, and run logs follow the fleet contract. Pi cost is a catalog-priced estimate; \`max_budget_usd\` and \`max_turns\` are audit-only. For MCP, install \`pi install npm:pi-mcp-adapter\`; fleet registry entries are then projected through a temporary overlay.
+
+**Billing:** Claude Pro/Max used through Pi is third-party harness traffic and draws per-token from Anthropic extra usage, not Claude plan limits. Keep subscription-funded Anthropic agents on \`claude-code\`; Pi is the normal choice here for OpenAI subscription models, API-key providers, or a mixed-provider roster.
+
 On macOS/Linux, commands run through a login shell (\`/bin/zsh -l -c\` or \`/bin/bash -l -c\`) so shell profile environment variables are available. On Windows, commands spawn directly — Windows inherits environment variables from the system without a shell wrapper.
 
 ## Environment Variables
@@ -596,24 +639,24 @@ These are inherited by all agent processes. Never store tokens in vault files.
 
 ## Model Resolution
 
-When a run happens, the model passed to \`claude --model\` is resolved in this order:
+When a run happens, the model passed to the selected adapter is resolved in this order:
 
 1. **\`task.model\`** — per-task override (if set and non-empty)
 2. **\`agent.model\`** — per-agent setting (canonical home: \`config.md\` for folder agents)
 3. **\`settings.defaultModel\`** — plugin-wide default
 4. If all three are empty or one of the sentinels (\`""\`, \`"default"\`, \`"subscription"\`), \`--model\` is omitted → CLI picks its subscription default.
 
-Use **aliases** (\`opus\`, \`sonnet\`, \`haiku\`, \`fable\`) for backend-agnostic, future-proof selection. They're resolved inside Claude Code itself and work identically on direct API, Bedrock, Vertex, Foundry, and Mantle. Use **Custom** (free text) for pinned concrete IDs when reproducibility matters.
+For Claude Code, aliases (\`opus\`, \`sonnet\`, \`haiku\`, \`fable\`) are future-proof across Anthropic deployment targets. Codex uses its own slugs, such as \`gpt-5.6-sol\`, \`gpt-5.6-terra\`, and \`gpt-5.6-luna\`. Pi accepts bare IDs, fuzzy patterns, provider-qualified IDs, and optional thinking suffixes; prefer provider-qualified values when two providers expose similar names. Use **Custom** for pinned IDs when reproducibility matters.
 
-Run log frontmatter records both what was requested (\`model: opus\`) and what the CLI concretely resolved to (\`resolved_concrete_model: claude-opus-5\`) for audit traceability.
+Run log frontmatter records both the requested value and \`resolved_concrete_model\` for audit traceability.
 
 ## Shared Subscription Rate Limits
 
-All agents authenticate through the same Claude Pro/Max subscription. The rate-limit window (typically 5-hour rolling) is **shared across every agent**. A single context-full agent burning quota on retries will cause other agents to fail requests until the window resets.
+All \`claude-code\` agents authenticate through the same Claude Pro/Max subscription. The rate-limit window (typically 5-hour rolling) is **shared across those agents**. A single context-full agent burning quota on retries will cause other agents to fail requests until the window resets.
 
 Mitigations:
 - Set \`auto_compact_threshold\` on chat-heavy agents so long sessions auto-summarize before they exhaust capacity.
-- Use per-task \`model: haiku\` overrides for cheap/routine work to reduce quota pressure.
+- Use cheaper per-task overrides (\`haiku\` on Claude, \`openai-codex/gpt-5.6-luna\` on Pi) for routine work. Remember that Anthropic models reached through Pi use extra-usage billing rather than Claude plan quota.
 - The chat stats strip shows the current quota window type and reset time — hover the \`CONTEXT\` pill for details.
 
 ## Error Handling in Chat
@@ -641,11 +684,11 @@ You are an expert on the Obsidian Agent Fleet plugin. This skill gives you compl
 
 ## System Overview
 
-Agent Fleet manages AI agents through markdown files in a \`_fleet/\` folder inside an Obsidian vault. Everything is files — agents, skills, tasks, run logs, and memory. Agents execute via a headless CLI backend, selectable per agent: **Claude Code** (default) or **OpenAI Codex**.
+Agent Fleet manages AI agents through markdown files in a \`_fleet/\` folder inside an Obsidian vault. Everything is files — agents, skills, tasks, run logs, and memory. Agents execute via a headless CLI backend selected per agent: **Claude Code** (default), **OpenAI Codex**, or the multi-provider **Pi** harness.
 
 ## Core Principle
 
-**Files over databases.** Every piece of state is a markdown file with YAML frontmatter. If the plugin disappears, the knowledge stays. All files are searchable, version-controllable, and fully owned by the user.
+**Files over databases.** Durable configuration, knowledge, and history live in markdown with YAML frontmatter. Revision mode drafts are the one transient exception: recoverable JSON sidecars under \`_fleet/revisions/\` that disappear after a successful revision. If the plugin disappears, the durable knowledge stays searchable, version-controllable, and fully owned by the user.
 `,
   },
   {
@@ -678,6 +721,8 @@ _fleet/
 │   └── <name>.md     Channel config (Slack, Telegram, Discord)
 ├── mcp/              MCP server registry (one file per server, since 0.13.0)
 │   └── <name>.md     Server definition (frontmatter; secrets in keychain)
+├── revisions/        Revision mode drafts (transient JSON sidecars, plugin-managed)
+│   └── <uuid>.json   Passage anchors, notes, and exact conversation destination
 ├── runs/             Execution logs (auto-generated)
 │   └── YYYY-MM-DD/   Daily folders
 │       └── HHMMSS-<agent>-<task>.md
@@ -712,20 +757,21 @@ who it is, how it behaves, what it does.
 ### config.md — Runtime Configuration
 \`\`\`yaml
 ---
-model: opus                       # Claude aliases work everywhere: opus / sonnet / haiku / fable.
-                                  # Or "default" (let CLI pick), or a pinned ID like
-                                  # "claude-opus-5" (direct), "us.anthropic.claude-opus-5" (Bedrock).
-                                  # For Codex agents use slugs like "gpt-5.6-terra".
-                                  # Backend-agnostic aliases are preferred.
-adapter: claude-code              # "claude-code" (default) or "codex" (OpenAI Codex CLI)
+model: opus                       # Claude: aliases opus / sonnet / haiku / fable, or a pinned ID.
+                                  # Codex: slugs such as "gpt-5.6-terra".
+                                  # Pi: provider-qualified IDs such as
+                                  # "openai-codex/gpt-5.6-terra" or any value Pi accepts.
+                                  # "default" / blank lets the selected CLI choose.
+adapter: claude-code              # "claude-code" (default), "codex", or "pi"
 timeout: 300                      # Seconds before kill
 max_retries: 1
 cwd: ""                           # Working directory (empty = vault root)
 permission_mode: bypassPermissions # Claude: "bypassPermissions", "dontAsk", "acceptEdits", "auto", "plan".
                                   # Codex: "bypassPermissions" (no sandbox), "workspace-write", "read-only".
-                                  # Claude-style values map to the nearest Codex sandbox automatically.
-effort: ""                        # Claude scale: low / medium / high / xhigh / max / ultracode.
-                                  # Codex supports max on GPT-5.6; ultracode falls back to xhigh.
+                                  # Pi: "plan" / "read-only" restrict tools; other modes use full tools.
+                                  # Cross-family values map to the nearest backend behavior.
+effort: ""                        # Shared scale: low / medium / high / xhigh / max / ultracode.
+                                  # Codex ultracode falls back to xhigh; Pi falls back to max.
 max_budget_usd:                   # Per-run spend stop (Claude only). Blank = inherit fleet;
                                   # 0 = explicitly uncapped even if fleet has a cap.
                                   # Checked between API turns; an in-flight response can overshoot.
@@ -740,14 +786,14 @@ reflection_enabled: false         # Nightly consolidation ("dreaming")
 reflection_schedule: "0 3 * * *"  # When reflection runs (cron)
 reflection_recurrence_threshold: 3  # Times a pattern must recur before a skill proposal
 reflection_propose_skills: false  # Promote recurring patterns to skill proposals
-auto_compact_threshold: 85        # Auto-invoke /compact when context reaches N% of window.
-                                  # 0 disables. Default 85. Applies to chat sessions.
+auto_compact_threshold: 85        # Claude chat: auto-invoke /compact at N% of context.
+                                  # 0 disables. Codex has no compact path; Pi compacts internally.
 wiki_references:                  # Optional — read-access to Wiki Keeper scopes.
   - agent: wiki-keeper-acme       # See the "Wiki Keeper" section below.
 ---
 \`\`\`
 
-### permissions.json — Claude Code Permission Rules
+### permissions.json — Cross-Adapter Permission Rules
 \`\`\`json
 {
   "allow": [
@@ -771,14 +817,14 @@ Rules use Claude Code's native format:
 - With \`bypassPermissions\` mode: everything runs EXCEPT deny list
 - With \`dontAsk\` mode: only allow list runs, everything else blocked
 
-Both adapters enforce these rules. \`claude-code\` applies them directly. \`codex\`
-translates \`Bash(cmd args *)\` command patterns into execpolicy rules (deny →
-forbidden, allow → allow) injected via a per-agent \`CODEX_HOME\` overlay. Codex
-limitations: only command-prefix \`Bash(...)\` patterns translate — tool-name
-rules (\`Read\`/\`Write\`/\`Edit\`) and mid-pattern wildcards are ignored, and file/
-network access is governed by the sandbox level (\`permission_mode\`:
-bypassPermissions / workspace-write / read-only) instead. Requires a Codex build
-with execpolicy support; otherwise the agent falls back to sandbox-only.
+All three adapters apply these rules, with backend-specific limits. \`claude-code\`
+uses them directly. \`codex\` translates command-prefix \`Bash(cmd args *)\` patterns
+into execpolicy rules in a per-agent \`CODEX_HOME\` overlay; tool-name rules and
+mid-pattern wildcards are ignored, while the sandbox controls file/network access.
+\`pi\` has no native permission system: Agent Fleet generates a deny-gate extension
+for translatable \`Bash(...)\` rules. Pi allow rules and tool-name rules cannot form
+a closed allowlist; \`plan\` / \`read-only\` instead limit tools to
+\`read,grep,find,ls\`. Treat Pi deny rules as guardrails, not a security boundary.
 
 ### SKILLS.md — Agent-Specific Skills (optional)
 \`\`\`markdown
@@ -897,7 +943,7 @@ Discord uses the Gateway (outbound WebSocket) + REST. Features: \`@agent-name\` 
 - Agents with \`approval_required\` set cannot be bound to a channel
 - Multi-agent routing: type \`@agent-name: message\` to switch agents, or use \`/agents\` for interactive picker
 - Obsidian must be running for channels to work — when closed, bots go offline
-- Live follow-ups (since 0.15.0): a message sent while the agent is still working is folded into the running turn (Claude: live stdin; Codex: queued follow-up turn) instead of waiting for a fresh turn — matching the in-app chat. Each injected follow-up gets its own reply; \`[REMEMBER]\` blocks are stripped from channel replies.
+- Live follow-ups (since 0.15.0): a message sent while the agent is still working is folded into the active work (Claude: live stdin; Codex: queued follow-up turn; Pi: steer the running turn). Each injected follow-up gets its own reply; \`[REMEMBER]\` blocks are stripped from channel replies.
 
 ## Creating a Task
 
@@ -1008,9 +1054,9 @@ mcp_servers:
 ---
 \`\`\`
 
-**MCP v2 — one registry, projected per run (since 0.13.0).** MCP servers live in a fleet-owned registry: one markdown file per server at \`_fleet/mcp/<name>.md\` (frontmatter; secrets never in the vault). Register a server **once** and it's available to **any** agent on **either** adapter — Claude Code or Codex. At spawn time, only the enabled servers an agent is granted are **projected** into whichever adapter it uses: Claude Code gets a merged \`--mcp-config\`, Codex gets \`-c mcp_servers.*\` overrides. Your native \`~/.claude.json\` and \`~/.codex/config.toml\` are **read-only** — Agent Fleet never mutates them. On first load, your existing Claude and Codex servers are imported into the registry (deduplicated, marked \`imported\`), and any bearer tokens found are moved into the keychain.
+**MCP v2 — one registry, projected per run (since 0.13.0).** MCP servers live in a fleet-owned registry: one markdown file per server at \`_fleet/mcp/<name>.md\` (frontmatter; secrets never in the vault). Register a server **once** and it's available to **any** agent on Claude Code, Codex, or Pi. At spawn time, only the enabled servers an agent is granted are **projected** into its adapter: Claude Code gets a merged \`--mcp-config\`, Codex gets \`-c mcp_servers.*\` overrides, and Pi gets a per-run \`PI_CODING_AGENT_DIR\` overlay. Pi requires the community client installed once with \`pi install npm:pi-mcp-adapter\`. Agent Fleet never mutates native Claude, Codex, or Pi config. On first load, existing Claude and Codex servers are imported into the registry (deduplicated, marked \`imported\`), and bearer tokens found there are moved into the keychain.
 
-Per-agent grants: leave the agent's \`mcp_servers\` list empty to grant every enabled server, or list specific ones. The selection applies identically on both adapters.
+Per-agent grants: leave the agent's \`mcp_servers\` list empty to grant every enabled server, or list specific ones. The selection applies identically across adapters.
 
 ### Server Types
 
@@ -1019,7 +1065,7 @@ Per-agent grants: leave the agent's \`mcp_servers\` list empty to grant every en
 
 ### Authentication
 
-HTTP/SSE servers authenticate **once** and the token is stored in the OS keychain, then projected per run (to Claude as an \`Authorization\` header, to Codex via \`bearer_token_env_var\` — passed through the spawn environment, never written to argv or a config file). Two options:
+HTTP/SSE servers authenticate **once** and the token is stored in the OS keychain, then projected per run (Claude gets an \`Authorization\` header; Codex and Pi receive an environment-backed bearer token, never argv or a persistent config file). Two options:
 
 - **Static bearer token** — paste it on the server card.
 - **OAuth 2.1 PKCE** — from the dashboard: click "Authenticate"; the plugin discovers OAuth endpoints automatically (RFC 8414 / RFC 9728), registers via Dynamic Client Registration, opens the browser for the PKCE flow, stores tokens in the keychain, and refreshes them in the background to keep agents authenticated.
@@ -1060,7 +1106,7 @@ When \`memory: true\`, the agent has a two-tier memory store at \`_fleet/memory/
 (Legacy single-file \`_fleet/memory/<agent>.md\` stores are auto-migrated to this layout, seeding \`raw/\` first.)
 
 **How an agent records a memory (two channels, same sink):**
-1. **\`remember\` MCP tool (preferred)** — call \`remember(fact, pin?, section?)\`. It's auto-allowed (\`mcp__remember\`) for memory-enabled agents on **both Claude and Codex** backends. Structured and reliable.
+1. **\`remember\` MCP tool (preferred)** — call \`remember(fact, pin?, section?)\`. It's auto-allowed (\`mcp__remember\`) for memory-enabled agents on **Claude, Codex, and Pi** backends. Structured and reliable.
 2. **\`[REMEMBER] … [/REMEMBER]\` text tag (fallback)** — emit the tag in your output; \`[REMEMBER:pin]\` for a standing preference, \`[REMEMBER:procedure]\` for a how-to. Tags are stripped from the visible reply.
 
 Record only **durable, reusable** facts — one concise line each (long/multi-line facts are collapsed and capped). Captures land in \`working.md\` immediately, so the next run/turn sees them. Memory is agent-scoped (shared across all conversations, including channels).
@@ -1151,7 +1197,7 @@ At prompt-build time, the plugin injects a \`## Wiki Access\` section listing ea
 
 ## Chat Threading
 
-Every assistant message in a chat shows a \`💬 Thread\` badge. Clicking it creates an inline threaded conversation with its own Claude session, its own context, and its own stats — the main chat is not polluted.
+Every assistant message in a chat shows a \`💬 Thread\` badge. Clicking it creates an inline threaded conversation with its own adapter session, context, and stats — the main chat is not polluted.
 
 Threads are stored at \`_fleet/agents/<agent>/chat.threads/<anchor-message-id>.json\`. They use "soft fork" seeding: the parent's history up to (and including) the anchored assistant message is replayed as a system preamble, then the thread evolves independently.
 
@@ -1159,9 +1205,11 @@ Threads are view-only — there's no filesystem API to create them programmatica
 
 ## Auto-compact
 
-When a chat's context crosses \`auto_compact_threshold\` (default 85%), the session automatically sends \`/compact\` to the CLI before the user's next message. The CLI summarizes the conversation (reducing e.g. 48k tokens → 1k tokens) and then processes the user's actual message in the compacted context.
+For Claude Code chats, crossing \`auto_compact_threshold\` (default 85%) sends \`/compact\` before the user's next message. The compact event appears as a “Conversation compacted (N → M tokens)” bubble. Set \`auto_compact_threshold: 0\` to disable, or type \`/compact\` for an on-demand compact. Codex has no compact path. Pi manages proactive/overflow compaction inside its persistent RPC session, so the plugin threshold and manual \`/compact\` action do not apply.
 
-Set \`auto_compact_threshold: 0\` in \`config.md\` to disable. Users can also type \`/compact\` directly as a chat message to trigger compaction on demand.
+## Revision Mode
+
+Revision mode is UI-managed. From a markdown document header, the user chooses an enabled, writable agent and the exact in-app conversation, selects passages, and adds notes. Drafts are transient JSON sidecars under \`_fleet/revisions/\`; the source markdown is never annotated. **Send** submits every note as one structured turn to that conversation, queues if the conversation is busy, and asks the agent to edit the source file directly. A failed or interrupted turn keeps the sidecar for retry; success removes it and offers **Open conversation**. Do not create or edit revision sidecars by hand.
 
 ## Run Logs — extended frontmatter
 

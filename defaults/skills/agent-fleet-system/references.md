@@ -11,7 +11,7 @@
 | plan | Read-only | Hard-blocked | Research/analysis |
 | default | Prompts for permission | Hard-blocked | Not useful for headless |
 
-These are the Claude Code permission modes. **Codex agents** use sandbox levels instead — `workspace-write` / `read-only` (and `bypassPermissions` maps to full access); the modes above are mapped to the nearest Codex equivalent. `Bash(...)` allow/deny rules are translated to Codex execpolicy where possible (command-prefix patterns only). See the "Agent Configuration" permissions notes in `tools.md` for the full Codex behavior. The "Claude Code CLI Flags" section below applies to `claude-code` agents only.
+These are the Claude Code permission modes. **Codex agents** use sandbox levels instead — `workspace-write` / `read-only` (and `bypassPermissions` maps to full access); values map to the nearest equivalent. `Bash(...)` allow/deny rules translate to Codex execpolicy where possible (command-prefix patterns only). **Pi agents** have no native sandbox or permission prompts: `plan` / `read-only` restrict tools to `read,grep,find,ls`, while translatable `Bash(...)` deny rules run through a generated gate extension. Pi allowlists are not closed and its deny gate is a guardrail, not a security boundary. See `tools.md` for details. The "Claude Code CLI Flags" section below applies only to `claude-code` agents.
 
 ## Claude Sandbox Settings (fleet-wide)
 
@@ -64,6 +64,14 @@ Known-old builds gate version-sensitive behavior with an actionable error rather
 
 Startup warnings are visible but non-blocking — an out-of-date CLI can still run where its supported feature set allows.
 
+## Pi Backend
+
+Install Pi with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`, then run `pi` and use `/login`. Set `adapter: pi`; the agent/task model may be any Pi-supported value, including provider-qualified IDs such as `openai-codex/gpt-5.6-terra`. The editor's model list comes from `pi --list-models`, so it only shows models exposed by connected providers.
+
+Pi uses one persistent `--mode rpc` process per chat and steers a running turn when a follow-up arrives. Structured output, tasks, heartbeat, channels, memory, effort, and run logs follow the fleet contract. Pi cost is a catalog-priced estimate; `max_budget_usd` and `max_turns` are audit-only. For MCP, install `pi install npm:pi-mcp-adapter`; fleet registry entries are then projected through a temporary overlay.
+
+**Billing:** Claude Pro/Max used through Pi is third-party harness traffic and draws per-token from Anthropic extra usage, not Claude plan limits. Keep subscription-funded Anthropic agents on `claude-code`; Pi is the normal choice here for OpenAI subscription models, API-key providers, or a mixed-provider roster.
+
 On macOS/Linux, commands run through a login shell (`/bin/zsh -l -c` or `/bin/bash -l -c`) so shell profile environment variables are available. On Windows, commands spawn directly — Windows inherits environment variables from the system without a shell wrapper.
 
 ## Environment Variables
@@ -115,24 +123,24 @@ These are inherited by all agent processes. Never store tokens in vault files.
 
 ## Model Resolution
 
-When a run happens, the model passed to `claude --model` is resolved in this order:
+When a run happens, the model passed to the selected adapter is resolved in this order:
 
 1. **`task.model`** — per-task override (if set and non-empty)
 2. **`agent.model`** — per-agent setting (canonical home: `config.md` for folder agents)
 3. **`settings.defaultModel`** — plugin-wide default
 4. If all three are empty or one of the sentinels (`""`, `"default"`, `"subscription"`), `--model` is omitted → CLI picks its subscription default.
 
-Use **aliases** (`opus`, `sonnet`, `haiku`, `fable`) for backend-agnostic, future-proof selection. They're resolved inside Claude Code itself and work identically on direct API, Bedrock, Vertex, Foundry, and Mantle. Use **Custom** (free text) for pinned concrete IDs when reproducibility matters.
+For Claude Code, aliases (`opus`, `sonnet`, `haiku`, `fable`) are future-proof across Anthropic deployment targets. Codex uses its own slugs, such as `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`. Pi accepts bare IDs, fuzzy patterns, provider-qualified IDs, and optional thinking suffixes; prefer provider-qualified values when two providers expose similar names. Use **Custom** for pinned IDs when reproducibility matters.
 
-Run log frontmatter records both what was requested (`model: opus`) and what the CLI concretely resolved to (`resolved_concrete_model: claude-opus-5`) for audit traceability.
+Run log frontmatter records both the requested value and `resolved_concrete_model` for audit traceability.
 
 ## Shared Subscription Rate Limits
 
-All agents authenticate through the same Claude Pro/Max subscription. The rate-limit window (typically 5-hour rolling) is **shared across every agent**. A single context-full agent burning quota on retries will cause other agents to fail requests until the window resets.
+All `claude-code` agents authenticate through the same Claude Pro/Max subscription. The rate-limit window (typically 5-hour rolling) is **shared across those agents**. A single context-full agent burning quota on retries will cause other agents to fail requests until the window resets.
 
 Mitigations:
 - Set `auto_compact_threshold` on chat-heavy agents so long sessions auto-summarize before they exhaust capacity.
-- Use per-task `model: haiku` overrides for cheap/routine work to reduce quota pressure.
+- Use cheaper per-task overrides (`haiku` on Claude, `openai-codex/gpt-5.6-luna` on Pi) for routine work. Remember that Anthropic models reached through Pi use extra-usage billing rather than Claude plan quota.
 - The chat stats strip shows the current quota window type and reset time — hover the `CONTEXT` pill for details.
 
 ## Error Handling in Chat

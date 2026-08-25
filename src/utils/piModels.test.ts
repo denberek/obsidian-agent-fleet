@@ -21,6 +21,7 @@ describe("parsePiModelList", () => {
       value: "anthropic/claude-opus-5",
       context: "1M",
       thinking: true,
+      images: true,
     });
   });
 

@@ -1121,6 +1121,7 @@ describe("ChatSession Pi RPC — event translation and turn lifecycle", () => {
     process: { stdin: { write: (s: string) => boolean } } | null;
     isProcessAlive: boolean;
     stats: { costTotalUsd: number; turnCount: number; concreteModel?: string; contextTokensUsed?: number };
+    basePromptSent: boolean;
   };
 
   function makePiSession(): { session: ChatSession; s: PiInternals; events: Array<{ type: string; content: string; toolName?: string; errorMessage?: string }> } {
@@ -1237,6 +1238,41 @@ describe("ChatSession Pi RPC — event translation and turn lifecycle", () => {
     expect(written).toHaveLength(1);
   });
 
+  it("sends native images on an opening Pi RPC prompt without persisting base64", async () => {
+    const { session, s } = makePiSession();
+    const written: string[] = [];
+    s.process = { stdin: { write: (line: string) => { written.push(line); return true; } } };
+    s.isProcessAlive = true;
+    s.basePromptSent = true;
+
+    const turn = session.sendMessage("describe it", () => undefined, undefined, ["shot.png"], {
+      nativeImages: [{
+        displayName: "shot.png",
+        vaultPath: "_fleet/chat-images/shot.png",
+        mimeType: "image/png",
+        data: "iVBORw0KGgo=",
+      }],
+    });
+    await Promise.resolve();
+
+    expect(JSON.parse(written[0]!)).toEqual({
+      id: "turn-1",
+      type: "prompt",
+      message: "describe it",
+      images: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }],
+    });
+    expect(session.messages[0]?.imageAttachments).toEqual([{
+      kind: "image",
+      name: "shot.png",
+      vaultPath: "_fleet/chat-images/shot.png",
+      mimeType: "image/png",
+    }]);
+    expect(JSON.stringify(session.messages)).not.toContain("iVBORw0KGgo=");
+
+    s.handleStdout(JSON.stringify({ type: "agent_end", messages: [] }) + "\n");
+    await turn;
+  });
+
   it("steers mid-turn injects into the current run without bumping pendingTurns", () => {
     const { session, s } = makePiSession();
     const written: string[] = [];
@@ -1245,12 +1281,20 @@ describe("ChatSession Pi RPC — event translation and turn lifecycle", () => {
     s.pendingTurns = 1;
     s.setStreaming(true);
 
-    session.injectMessage("change of plan");
+    session.injectMessage("change of plan", undefined, ["diagram.webp"], {
+      nativeImages: [{
+        displayName: "diagram.webp",
+        vaultPath: "_fleet/chat-images/diagram.webp",
+        mimeType: "image/webp",
+        data: "UklGRg==",
+      }],
+    });
     expect(s.pendingTurns).toBe(1);
     expect(JSON.parse(written[0]!)).toEqual({
       id: "steer-1",
       type: "prompt",
       message: "change of plan",
+      images: [{ type: "image", data: "UklGRg==", mimeType: "image/webp" }],
       streamingBehavior: "steer",
     });
 

@@ -297,4 +297,25 @@ To query: `@wiki-keeper-acme: what do we know about competitor X?` in any chat s
 auto_compact_threshold: 70     # was 85 by default
 ```
 
-Explains: "Auto-compact now kicks in at 70% context instead of 85%. Next time the agent's chat reaches that threshold, the session will automatically send `/compact` before the next user message, and the user will see a 'Conversation compacted (N → M tokens)' notification bubble in the chat. Set to 0 to disable the auto-trigger; users can still type `/compact` manually at any time."
+Explains: "For a Claude Code chat, auto-compact now kicks in at 70% instead of 85%. Before the next user message, the session sends `/compact` and shows a 'Conversation compacted (N → M tokens)' bubble. Set 0 to disable it. Codex has no compact path; Pi manages compaction internally, so this threshold does not control Pi."
+
+---
+
+## Example 13: Create a Pi agent on an OpenAI model
+
+**User:** Create a general assistant on Pi using GPT-5.6 Terra.
+
+**Agent:** Creates the normal folder agent and uses this runtime config:
+
+```yaml
+---
+model: openai-codex/gpt-5.6-terra
+adapter: pi
+timeout: 300
+permission_mode: bypassPermissions
+memory: true
+auto_compact_threshold: 85
+---
+```
+
+Explains: "The provider-qualified model keeps Pi on OpenAI's Codex provider. Connect it first by running `pi` and using `/login`. If the agent needs fleet MCP servers, install the community client once with `pi install npm:pi-mcp-adapter`. Pi records spend/turn caps but cannot enforce them."

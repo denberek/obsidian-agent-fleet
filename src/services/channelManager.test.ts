@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import type { FleetRepository } from "../fleetRepository";
 import type { ChannelAdapter, InboundHandler, InboundMessage, StatusHandler } from "./channels/adapter";
+import type { ChatTurnOptions } from "./chatSession";
 
 // ═══════════════════════════════════════════════════════
 //  Test fixtures
@@ -133,7 +134,9 @@ const vaultStub = {
   cachedRead: async () => "{}",
   createFolder: async () => { /* no-op */ },
   create: async () => { /* no-op */ },
+  createBinary: async () => { /* no-op */ },
   modify: async () => { /* no-op */ },
+  adapter: { basePath: "/vault" },
 } as never;
 
 // ═══════════════════════════════════════════════════════
@@ -226,7 +229,10 @@ interface FakeChatSessionShape {
   hibernateCalls: number;
   abortCalls: number;
   sendMessageCalls: string[];
+  sendMessageAttachments: Array<string[] | undefined>;
+  sendMessageOptions: Array<ChatTurnOptions | undefined>;
   injectCalls: string[];
+  injectOptions: Array<ChatTurnOptions | undefined>;
   loadPersistedStateCalls: number;
   nextResponse: { text: string; toolCalls: Array<{ name: string }> };
   sendMessageFn?: (text: string) => Promise<{ text: string; toolCalls: Array<{ name: string }> }>;
@@ -235,8 +241,11 @@ interface FakeChatSessionShape {
   sendMessage(
     text: string,
     onEvent?: (event: FakeStreamEvent) => void,
+    fullText?: string,
+    attachments?: string[],
+    options?: ChatTurnOptions,
   ): Promise<{ text: string; toolCalls: Array<{ name: string }> }>;
-  injectMessage(text: string): void;
+  injectMessage(text: string, fullText?: string, attachments?: string[], options?: ChatTurnOptions): void;
   hibernate(): void;
   abort(): void;
 }
@@ -252,7 +261,10 @@ const mocks = vi.hoisted(() => {
     public hibernateCalls = 0;
     public abortCalls = 0;
     public sendMessageCalls: string[] = [];
+    public sendMessageAttachments: Array<string[] | undefined> = [];
+    public sendMessageOptions: Array<ChatTurnOptions | undefined> = [];
     public injectCalls: string[] = [];
+    public injectOptions: Array<ChatTurnOptions | undefined> = [];
     public loadPersistedStateCalls = 0;
     public nextResponse: { text: string; toolCalls: Array<{ name: string }> } = {
       text: "OK from agent",
@@ -308,8 +320,13 @@ const mocks = vi.hoisted(() => {
     async sendMessage(
       text: string,
       onEvent?: (event: FakeStreamEvent) => void,
+      _fullText?: string,
+      attachments?: string[],
+      options?: ChatTurnOptions,
     ): Promise<{ text: string; toolCalls: Array<{ name: string }> }> {
       this.sendMessageCalls.push(text);
+      this.sendMessageAttachments.push(attachments);
+      this.sendMessageOptions.push(options);
       this.activeOnEvent = onEvent;
       this.isStreaming = true;
       this.lastActiveAt = Date.now();
@@ -329,10 +346,16 @@ const mocks = vi.hoisted(() => {
       }
     }
 
-    injectMessage(text: string): void {
+    injectMessage(
+      text: string,
+      _fullText?: string,
+      _attachments?: string[],
+      options?: ChatTurnOptions,
+    ): void {
       // Mirror the real guard: a follow-up only folds in while a turn is live.
       if (!this.isStreaming) return;
       this.injectCalls.push(text);
+      this.injectOptions.push(options);
       this.turnQueue.push(text);
     }
 
@@ -563,6 +586,62 @@ describe("ChannelManager.handleInbound — allowlist", () => {
     // Typing indicator fired on and off
     expect(adapter.typingCalls.filter((t) => t.on)).toHaveLength(1);
     expect(adapter.typingCalls.filter((t) => !t.on)).toHaveLength(1);
+    await manager.stop();
+  });
+});
+
+describe("ChannelManager.handleInbound — native Pi images", () => {
+  it("sends supported channel images through Pi RPC options without path prose", async () => {
+    const { manager, adapters, snapshot } = buildHarness({
+      agents: [makeAgent({ adapter: "pi" })],
+    });
+    await manager.start(snapshot);
+    const adapter = adapters.get("test-slack")!;
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+
+    adapter.simulateInbound({
+      conversationId: "slack:T1:C1:U1",
+      externalUserId: "U1",
+      text: "describe this",
+      timestamp: new Date().toISOString(),
+      images: [{ data: png.buffer, filename: "screen.png", mimeType: "image/png" }],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const session = sessionInstances[0]!;
+    expect(session.sendMessageCalls).toEqual(["describe this"]);
+    expect(session.sendMessageAttachments).toEqual([["screen.png"]]);
+    expect(session.sendMessageOptions[0]?.nativeImages).toMatchObject([{
+      displayName: "screen.png",
+      vaultPath: "_fleet/chat-images/screen.png",
+      mimeType: "image/png",
+    }]);
+    expect(session.sendMessageOptions[0]?.nativeImages?.[0]?.data).toBe(Buffer.from(png).toString("base64"));
+    expect(session.sendMessageCalls[0]).not.toContain("located at");
+    await manager.stop();
+  });
+
+  it("appends the analyze instruction to image-only messages on the Read-tool fallback", async () => {
+    const { manager, adapters, snapshot } = buildHarness({
+      agents: [makeAgent({ adapter: "claude-code" })],
+    });
+    await manager.start(snapshot);
+    const adapter = adapters.get("test-slack")!;
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+
+    adapter.simulateInbound({
+      conversationId: "slack:T1:C1:U1",
+      externalUserId: "U1",
+      text: "",
+      timestamp: new Date().toISOString(),
+      images: [{ data: png.buffer, filename: "screen.png", mimeType: "image/png" }],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const session = sessionInstances[0]!;
+    expect(session.sendMessageCalls[0]).toContain("located at");
+    expect(session.sendMessageCalls[0]).toMatch(/Please analyze this image\.$/);
+    expect(session.sendMessageOptions[0]?.nativeImages).toBeUndefined();
     await manager.stop();
   });
 });

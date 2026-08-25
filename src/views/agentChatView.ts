@@ -1,4 +1,4 @@
-import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf, normalizePath, setIcon } from "obsidian";
 import { ConfirmModal } from "../modals/confirmModal";
 
 // WorkspaceLeaf.updateHeader() exists at runtime but isn't in Obsidian's
@@ -14,6 +14,14 @@ import type AgentFleetPlugin from "../main";
 import type { AgentConfig, ConversationMeta } from "../types";
 import { createIcon } from "../utils/icons";
 import { stripRememberTags } from "../utils/memoryFormat";
+import {
+  getChatBackendCapabilities,
+  prepareNativeImage,
+  type ChatBackendCapabilities,
+  type NativeImageAttachment,
+} from "../utils/chatImages";
+import { resolveModel } from "../utils/modelResolution";
+import { listPiModels } from "../utils/piModels";
 // Type-only now: the view no longer constructs ChatSession instances — the
 // shared conversation manager owns session identity.
 import type {
@@ -28,6 +36,29 @@ import type {
   ManagedConversation,
   ManagedConversationEvent,
 } from "../services/inAppConversationManager";
+
+interface SavedChatImage {
+  /** Alias used by the existing attachment-pill rendering. */
+  name: string;
+  /** Absolute path for the Read-tool flow (Claude/Codex, and Pi fallbacks). */
+  path: string;
+  /** Transient Pi RPC payload; null when the backend has no native transport
+   *  or the image is oversized/non-raster and must ride the Read-tool path. */
+  native: NativeImageAttachment | null;
+}
+
+/** Collect the native payloads a turn should carry, or undefined when the
+ *  backend (or every attached image) rides the Read-tool path instead. */
+function nativeImagePayloads(
+  images: SavedChatImage[],
+  capabilities: ChatBackendCapabilities,
+): NativeImageAttachment[] | undefined {
+  if (!capabilities.nativeImages) return undefined;
+  const native = images
+    .map((img) => img.native)
+    .filter((n): n is NativeImageAttachment => n !== null);
+  return native.length > 0 ? native : undefined;
+}
 
 interface LiveAssistantMessage {
   bubble: HTMLElement;
@@ -272,7 +303,7 @@ export class AgentChatView extends ItemView {
 
   // Attachments
   private attachedFiles: TFile[] = [];
-  private attachedImages: Array<{ name: string; path: string }> = [];
+  private attachedImages: SavedChatImage[] = [];
   private pillsRow!: HTMLElement;
 
   // Streaming state (DOM handles — written only by renderIndicators())
@@ -1716,7 +1747,7 @@ export class AgentChatView extends ItemView {
     // ── Attachments: per-thread local state so multiple open threads don't
     // clobber each other. Mirrors main chat's files + images + pills layout.
     const threadFiles: TFile[] = [];
-    const threadImages: Array<{ name: string; path: string }> = [];
+    const threadImages: SavedChatImage[] = [];
     const composerWrap = wrap.createDiv({ cls: "af-thread-composer-wrap" });
     const pillsRow = composerWrap.createDiv({ cls: "af-chat-pills-row af-thread-pills-row" });
     pillsRow.setCssStyles({ display: "none" });
@@ -1784,9 +1815,13 @@ export class AgentChatView extends ItemView {
         new Notice(`"${candidateName}" is already attached`);
         return;
       }
-      const saved = await this.saveImageBlobToVault(file);
+      const saved = await this.saveImageBlobToVault(
+        file,
+        getChatBackendCapabilities(thread.agent.adapter),
+      );
       if (!saved) return;
       threadImages.push(saved);
+      void this.warnIfPiModelLacksImages(thread.agent);
       renderThreadPills();
     };
 
@@ -1860,11 +1895,18 @@ export class AgentChatView extends ItemView {
       const text = input.value.trim();
       if (!text || thread.isStreaming) return;
 
-      // Build attachment context + names BEFORE clearing state
-      const attachmentContext = await this.buildAttachmentContextFor(threadFiles, threadImages);
+      // Build backend-specific attachment inputs BEFORE clearing state. Pi
+      // sends supported images natively; everything else (and Pi fallbacks)
+      // rides the existing path prose.
+      const imagesForTurn = [...threadImages];
+      const capabilities = getChatBackendCapabilities(thread.agent.adapter);
+      const attachmentContext = await this.buildAttachmentContextFor(
+        threadFiles,
+        capabilities.nativeImages ? imagesForTurn.filter((img) => !img.native) : imagesForTurn,
+      );
       const attachedNames = [
         ...threadFiles.map((f) => f.name),
-        ...threadImages.map((img) => img.name),
+        ...imagesForTurn.map((img) => img.name),
       ];
       const fullText = attachmentContext ? `${attachmentContext}${text}` : undefined;
 
@@ -1901,7 +1943,9 @@ export class AgentChatView extends ItemView {
             setThreadActivity();
             setThreadStreaming(false);
           }
-        }, fullText, attachedNames.length > 0 ? attachedNames : undefined);
+        }, fullText, attachedNames.length > 0 ? attachedNames : undefined, {
+          nativeImages: nativeImagePayloads(imagesForTurn, capabilities),
+        });
         // Turn done — refresh badge counter on the parent. We don't
         // re-render the whole thread; optimistic + streamed DOM already
         // matches what's in thread.messages.
@@ -2078,44 +2122,84 @@ export class AgentChatView extends ItemView {
     this.renderPills();
   }
 
-  /** Save a pasted/dropped image blob into the vault and return its name
-   *  + absolute-path pair. Shared by the main chat and thread composers so
-   *  both feed the Claude CLI the same way. Returns null on failure (the
-   *  caller shows the toast — it's plumbed where to anchor the error). */
+  /** Save and validate a pasted/dropped raster image. The returned object
+   *  carries both the legacy absolute path (Claude/Codex) and a transient Pi
+   *  RPC payload; only its vault-relative metadata is persisted with chat. */
   private async saveImageBlobToVault(
     file: File,
-  ): Promise<{ name: string; path: string } | null> {
+    capabilities: ChatBackendCapabilities,
+  ): Promise<SavedChatImage | null> {
     const ext = file.type.split("/")[1]?.replace("jpeg", "jpg") ?? "png";
     const timestamp = Date.now();
-    const name = file.name && file.name !== "image" ? file.name : `pasted-${timestamp}.${ext}`;
+    const rawName = file.name && file.name !== "image" ? file.name : `pasted-${timestamp}.${ext}`;
+    const name = rawName.replace(/[\\/:*?"<>|]/g, "-");
 
-    const dir = `${this.plugin.settings.fleetFolder}/chat-images`;
-    const vaultPath = `${dir}/${timestamp}-${name}`;
+    const dir = normalizePath(`${this.plugin.settings.fleetFolder}/chat-images`);
+    const vaultPath = normalizePath(`${dir}/${timestamp}-${name}`);
 
     try {
+      const buffer = await file.arrayBuffer();
+      // Native validation applies only where native transport exists —
+      // Claude/Codex attachments must keep accepting any file the Read tool
+      // can handle (oversized rasters, SVG, …). Unsuitable images on Pi fall
+      // back to the Read-tool path, mirroring the channel behavior.
+      let native: NativeImageAttachment | null = null;
+      if (capabilities.nativeImages) {
+        try {
+          native = prepareNativeImage(buffer, name, vaultPath);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          new Notice(`"${name}" can't be sent inline (${msg}) — the agent will read it from disk instead.`);
+        }
+      }
       if (!this.app.vault.getAbstractFileByPath(dir)) {
         await this.app.vault.createFolder(dir);
       }
-      const buffer = await file.arrayBuffer();
       await this.app.vault.createBinary(vaultPath, buffer);
       const adapter = this.app.vault.adapter as { getBasePath?: () => string };
       const basePath = adapter.getBasePath?.() ?? "";
-      return { name, path: `${basePath}/${vaultPath}` };
+      return {
+        name,
+        path: basePath ? `${basePath}/${vaultPath}` : vaultPath,
+        native,
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      new Notice(`Failed to save image: ${msg}`);
+      new Notice(`Failed to attach image: ${msg}`);
       return null;
     }
   }
 
-  /** Build the `## Attached Files` context section for an explicit set of
-   *  files + images. Shared helper; main chat and thread composer both call
-   *  it with their own state. */
+  /** Finding a Pi model that reports no image support is worth a heads-up at
+   *  attach time — non-blocking, silent when the catalog or model is unknown
+   *  ("warn, never rewrite"). */
+  private async warnIfPiModelLacksImages(agent: AgentConfig | undefined): Promise<void> {
+    if (!agent || !getChatBackendCapabilities(agent.adapter).nativeImages) return;
+    try {
+      const resolved = resolveModel(null, agent, this.plugin.settings).value?.trim();
+      if (!resolved) return;
+      const wanted = resolved.replace(/:thinking$/i, "").toLowerCase();
+      const catalog = await listPiModels(this.plugin.settings.piCliPath);
+      if (catalog.unavailable) return;
+      const entry = [...catalog.anthropic, ...catalog.openai].find(
+        (m) => m.value.toLowerCase() === wanted || m.id.toLowerCase() === wanted,
+      );
+      if (entry && !entry.images) {
+        new Notice(`Model ${entry.id} doesn't report image support in Pi — the turn may be rejected.`);
+      }
+    } catch {
+      // Catalog probing must never block an attach.
+    }
+  }
+
+  /** Build the `## Attached Files` prose for text documents plus the images
+   *  that ride the Read-tool path. Callers pass only those images — native
+   *  payloads are excluded to avoid duplicate Read calls. */
   private async buildAttachmentContextFor(
     files: TFile[],
-    images: Array<{ name: string; path: string }>,
+    proseImages: SavedChatImage[],
   ): Promise<string> {
-    if (files.length === 0 && images.length === 0) return "";
+    if (files.length === 0 && proseImages.length === 0) return "";
     const sections: string[] = [];
     for (const file of files) {
       try {
@@ -2125,7 +2209,7 @@ export class AgentChatView extends ItemView {
         sections.push(`### ${file.name}\n(Could not read file)`);
       }
     }
-    for (const img of images) {
+    for (const img of proseImages) {
       sections.push(`### Image: ${img.name}\nThe image file is located at: ${img.path}\nPlease read and analyze this image.`);
     }
     return `## Attached Files\n\n${sections.join("\n\n")}\n\n---\n\n`;
@@ -2138,9 +2222,16 @@ export class AgentChatView extends ItemView {
       new Notice(`"${candidateName}" is already attached`);
       return;
     }
-    const saved = await this.saveImageBlobToVault(file);
+    const agent = this.selectedAgentName
+      ? this.plugin.repository.getAgentByName(this.selectedAgentName)
+      : undefined;
+    const saved = await this.saveImageBlobToVault(
+      file,
+      getChatBackendCapabilities(agent?.adapter),
+    );
     if (!saved) return;
     this.attachedImages.push(saved);
+    void this.warnIfPiModelLacksImages(agent);
     this.renderPills();
   }
 
@@ -2188,10 +2279,6 @@ export class AgentChatView extends ItemView {
     }
   }
 
-  private buildAttachmentContext(): Promise<string> {
-    return this.buildAttachmentContextFor(this.attachedFiles, this.attachedImages);
-  }
-
   // ═══════════════════════════════════════════════════════
   //  Send
   // ═══════════════════════════════════════════════════════
@@ -2204,11 +2291,18 @@ export class AgentChatView extends ItemView {
     const userText = this.textarea.value.trim();
     if (!userText) return;
 
-    // Build attachment context before clearing
-    const attachmentContext = await this.buildAttachmentContext();
+    // Build backend-specific attachment inputs before clearing. Native Pi
+    // images are deliberately omitted from path prose to avoid duplicate Read
+    // calls and Bedrock image-bearing tool results.
+    const imagesForTurn = [...this.attachedImages];
+    const capabilities = getChatBackendCapabilities(managed.session.agent.adapter);
+    const attachmentContext = await this.buildAttachmentContextFor(
+      this.attachedFiles,
+      capabilities.nativeImages ? imagesForTurn.filter((img) => !img.native) : imagesForTurn,
+    );
     const attachedNames = [
       ...this.attachedFiles.map((f) => f.name),
-      ...this.attachedImages.map((img) => img.name),
+      ...imagesForTurn.map((img) => img.name),
     ];
 
     // Clear input and attachments, reset textarea height
@@ -2241,6 +2335,7 @@ export class AgentChatView extends ItemView {
         displayText: userText,
         fullText,
         attachments: attachedNames.length > 0 ? attachedNames : undefined,
+        nativeImages: nativeImagePayloads(imagesForTurn, capabilities),
         origin: "chat",
         policy: "interactive",
         requestId,
@@ -2333,6 +2428,9 @@ export class AgentChatView extends ItemView {
  *  hint, or null when the error isn't recognized (no hint rendered). */
 export function recoveryHintFor(errorText: string): string | null {
   const t = errorText.toLowerCase();
+  if (/doesn't support the image field for user messages|does not support the image field for user messages/.test(t)) {
+    return "The model rejected an image returned by a tool. Update Pi to a compatible build and retry the conversation.";
+  }
   if (/context\s*(window|length)|prompt is too long|too many tokens|token limit|maximum context|context.{0,20}exceed/.test(t)) {
     return "Try a smaller model, or start a new session to clear history.";
   }

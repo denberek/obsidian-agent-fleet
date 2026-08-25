@@ -354,8 +354,7 @@ class RevisionSelectionAction {
       this.hide();
       return;
     }
-    el.style.visibility = "hidden";
-    el.style.display = "";
+    el.setCssStyles({ visibility: "hidden", display: "" });
     const width = el.offsetWidth || 132;
     const height = el.offsetHeight || 28;
     let left = coords.right + 8;
@@ -366,13 +365,15 @@ class RevisionSelectionAction {
     if (left + width > viewportWidth - 12) left = coords.left - width - 8;
     if (top < 12) top = coords.bottom + 8;
     if (top + height > viewportHeight - 12) top = viewportHeight - height - 12;
-    el.style.left = `${Math.max(12, left)}px`;
-    el.style.top = `${Math.max(12, top)}px`;
-    el.style.visibility = "";
+    el.setCssStyles({
+      left: `${Math.max(12, left)}px`,
+      top: `${Math.max(12, top)}px`,
+      visibility: "",
+    });
   }
 
   hide(): void {
-    if (this.el) this.el.style.display = "none";
+    this.el?.setCssStyles({ display: "none" });
   }
 
   ownsFocus(): boolean {
